@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs the rex-stack-icon daemon for every Rex session and restarts it when it
+  exits. launchd does not expand ~ or $HOME: replace both paths below with
+  absolute ones, the Rex binary from `command -v rex` and daemon.lua in your
+  clone, then load it with
+
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.bauke.rex-stack-icon.plist
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.bauke.rex-stack-icon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/rex</string>
+		<string>do</string>
+		<string>/Users/you/src/rex-stack-icon/daemon.lua</string>
+		<string>--all</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/tmp/rex-stack-icon.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/rex-stack-icon.log</string>
+</dict>
+</plist>
