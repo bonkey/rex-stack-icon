@@ -1,5 +1,7 @@
 local label = {}
 local label_fields = { base = true, stack = true, pr = true, written = true, renamed = true }
+local purpose_field = { purpose = true }
+local invalid_session = "session must be a stable Rex session ID"
 
 local function command(argv)
     return assert(rex.exec(argv))
@@ -28,9 +30,10 @@ local function acquire_lock(path)
 end
 
 -- Rex's Lua JSON tables lose nulls and cannot distinguish empty arrays
--- from empty objects. Keep other plugins' members in their original JSON.
+-- from empty objects. Keep other writers' members in their original JSON,
+-- dropping the members named in `owned`.
 -- The input has already been validated by rex.json.decode.
-local function other_members(contents)
+local function other_members(contents, owned)
     local members = {}
     local cursor = contents:find("{", 1, true) + 1
     local start = cursor
@@ -52,7 +55,7 @@ local function other_members(contents)
         elseif depth == 0 and (character == "," or character == "}") then
             if colon then
                 local key = assert(rex.json.decode(contents:sub(start, colon - 1)))
-                if not label_fields[key] then
+                if not owned[key] then
                     members[#members + 1] = contents:sub(start, cursor - 1)
                 end
             end
@@ -88,16 +91,20 @@ local function read_document(path)
     return decoded, contents
 end
 
-local function write_document(path, state, members)
-    local contents = assert(rex.json.encode(state))
-    if members and #members > 0 then
-        contents = contents:sub(1, -2) .. "," .. table.concat(members, ",") .. "}"
-    end
+local function write_file(path, contents)
     local file = assert(io.open(path, "wb"))
     local written, write_error = file:write(contents)
     local closed, close_error = file:close()
     assert(written, write_error)
     assert(closed, close_error)
+end
+
+local function write_document(path, state, members)
+    local contents = assert(rex.json.encode(state))
+    if members and #members > 0 then
+        contents = contents:sub(1, -2) .. "," .. table.concat(members, ",") .. "}"
+    end
+    write_file(path, contents)
 end
 
 local function check_view(view, session_id)
@@ -160,7 +167,7 @@ local function update_locked(path, staged, target, slot, value)
     for key in pairs(label_fields) do
         state[key] = decoded and decoded[key]
     end
-    local members = contents and other_members(contents)
+    local members = contents and other_members(contents, label_fields)
     local pending_path = path .. ".pending"
     local pending = read_document(pending_path)
     local live, view_error = rex.session.view(target)
@@ -221,17 +228,14 @@ local function update_locked(path, staged, target, slot, value)
     checked_command({ "rm", "-f", pending_path })
 end
 
-function label.update(session_id, slot, value)
-    if type(session_id) ~= "string" or not session_id:match("^[%w_:%-.]+$")
-        or session_id == "." or session_id == ".." then
-        return nil, "session must be a stable Rex session ID"
-    end
-    if slot ~= "stack" and slot ~= "pr" and slot ~= "base" then
-        return nil, "slot must be stack, pr, or base"
-    end
-    if type(value) ~= "string" then
-        return nil, "value must be a string (use --args with JSON for numeric or boolean text)"
-    end
+local function stable_session(session_id)
+    return type(session_id) == "string" and session_id:match("^[%w_:%-.]+$") ~= nil
+        and session_id ~= "." and session_id ~= ".."
+end
+
+-- Runs `change(path, staged, target)` while holding the session's directory lock.
+-- `change` stages the replacement record at `staged` and renames it over `path`.
+local function with_lock(session_id, change)
     local home = os.getenv("HOME")
     if not home or home == "" then
         return nil, "HOME is required to locate Rex label state"
@@ -243,16 +247,16 @@ function label.update(session_id, slot, value)
     local staged = lock .. "/pending.json"
     local target = { session_id = session_id }
     local locked = false
-    local ok, update_error = pcall(function()
+    local ok, change_error = pcall(function()
         checked_command({ "mkdir", "-p", "-m", "700", directory })
         acquire_lock(lock)
         locked = true
-        update_locked(path, staged, target, slot, value)
+        change(path, staged, target)
     end)
 
     local function record_cleanup(cleaned, cleanup_error)
         if not cleaned then
-            update_error = ok and tostring(cleanup_error) or (tostring(update_error) .. "\n" .. tostring(cleanup_error))
+            change_error = ok and tostring(cleanup_error) or (tostring(change_error) .. "\n" .. tostring(cleanup_error))
             ok = false
         end
     end
@@ -266,9 +270,46 @@ function label.update(session_id, slot, value)
         record_cleanup(pcall(checked_command, { "rmdir", lock }))
     end
     if not ok then
-        return nil, tostring(update_error)
+        return nil, tostring(change_error)
     end
     return true
+end
+
+function label.update(session_id, slot, value)
+    if not stable_session(session_id) then
+        return nil, invalid_session
+    end
+    if slot ~= "stack" and slot ~= "pr" and slot ~= "base" then
+        return nil, "slot must be stack, pr, or base"
+    end
+    if type(value) ~= "string" then
+        return nil, "value must be a string (use --args with JSON for numeric or boolean text)"
+    end
+    return with_lock(session_id, function(path, staged, target)
+        update_locked(path, staged, target, slot, value)
+    end)
+end
+
+-- Replaces only the record's `purpose` member with `purpose_json`, a JSON
+-- value kept as its original text. Label slots and other members are kept.
+function label.publish_purpose(session_id, purpose_json)
+    if not stable_session(session_id) then
+        return nil, invalid_session
+    end
+    if type(purpose_json) ~= "string" then
+        return nil, "purpose must be JSON text"
+    end
+    local _, decode_error = rex.json.decode(purpose_json)
+    if decode_error then
+        return nil, "purpose must be JSON text: " .. tostring(decode_error)
+    end
+    return with_lock(session_id, function(path, staged)
+        local _, contents = read_document(path)
+        local members = contents and other_members(contents, purpose_field) or {}
+        members[#members + 1] = '"purpose":' .. purpose_json
+        write_file(staged, "{" .. table.concat(members, ",") .. "}")
+        assert(os.rename(staged, path))
+    end)
 end
 
 if ... == "label" then

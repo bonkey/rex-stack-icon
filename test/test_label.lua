@@ -428,4 +428,72 @@ run("written records the label Rex restored", function()
     equal(state.written, "quiet-meadow")
 end)
 
+run("published purpose survives a later label update", function()
+    local test = fixture("session:publish-first", "work")
+    local purpose = [[{"title":"ship","links":[null]}]]
+    local published = [[{"purpose":{"title":"ship","links":[null]}}]]
+    local stacked = [[{"base":"work","stack":"🍏","written":"🍏 work","purpose":{"title":"ship","links":[null]}}]]
+
+    local label = require("label")
+    assert(label.publish_purpose("session:publish-first", purpose))
+    equal(read(test.path), published)
+    assert(label.update("session:publish-first", "stack", "🍏"))
+
+    equal(read(test.path), stacked)
+    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+end)
+
+run("publishing a purpose keeps the label slots", function()
+    local test = fixture("session:update-first", "work")
+    local initial = [[{"purpose":"draft","metadata":[null,{}]}]]
+    local stacked = [[{"base":"work","stack":"🍏","written":"🍏 work","purpose":"draft","metadata":[null,{}]}]]
+    local published = [[{"base":"work","stack":"🍏","written":"🍏 work","metadata":[null,{}],"purpose":"ship"}]]
+    write(test.path, initial)
+
+    local label = require("label")
+    assert(label.update("session:update-first", "stack", "🍏"))
+    assert(label.publish_purpose("session:update-first", [["ship"]]))
+
+    equal(read(test.path), published)
+    equal(test.live, "🍏 work")
+    equal(table.concat(test.calls, "\n"), [[view session:update-first
+set session:update-first 🍏 work
+view session:update-first]])
+    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+end)
+
+run("a busy lock stops purpose publication and leaves the record alone", function()
+    local test = fixture("session:publish-busy", "work")
+    local old = [[{"base":"work","written":"work","purpose":"draft"}]]
+    local lock = test.path .. ".lock"
+    write(test.path, old)
+    assert(exec({ "mkdir", lock }).ok)
+
+    local ok, err = require("label").publish_purpose("session:publish-busy", [["ship"]])
+
+    equal(ok, nil)
+    assert(err:find("session label is locked", 1, true), err)
+    equal(read(test.path), old)
+    equal(exec({ "test", "-d", lock }).ok, true)
+end)
+
+local publish_failure_cases = {
+    { name = "an invalid record", record = [[{"invalid":]], purpose = [["ship"]], message = "invalid JSON" },
+    { name = "invalid purpose JSON", record = [[{"purpose":"draft"}]], purpose = [[ship]], message = "invalid JSON" },
+}
+
+for _, case in ipairs(publish_failure_cases) do
+    run("purpose publication with " .. case.name .. " preserves the record and releases the lock", function()
+        local test = fixture("session:publish-failure", "work")
+        write(test.path, case.record)
+
+        local ok, err = require("label").publish_purpose("session:publish-failure", case.purpose)
+
+        equal(ok, nil)
+        assert(err:find(case.message, 1, true), err)
+        equal(read(test.path), case.record)
+        equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+    end)
+end
+
 print(test_count .. " label tests passed")
