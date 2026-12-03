@@ -1,5 +1,9 @@
 local label = {}
-local label_fields = { base = true, stack = true, pr = true, written = true, renamed = true }
+local state_fields = { "base", "stack", "pr", "written" }
+local label_fields = { renamed = true }
+for _, key in ipairs(state_fields) do
+    label_fields[key] = true
+end
 local purpose_field = { purpose = true }
 local invalid_session = "session must be a stable Rex session ID"
 
@@ -71,6 +75,15 @@ local function other_members(contents, owned)
     return members
 end
 
+local function check_state_fields(document, path)
+    for _, key in ipairs(state_fields) do
+        local value = document[key]
+        if value ~= nil and type(value) ~= "string" then
+            error("invalid label state field " .. key .. " in " .. path, 0)
+        end
+    end
+end
+
 local function read_document(path)
     local file, open_error = io.open(path, "rb")
     if not file then
@@ -88,6 +101,10 @@ local function read_document(path)
     assert(contents:match("^%s*{"), "label state must be a JSON object: " .. path)
     local decoded, decode_error = rex.json.decode(contents)
     assert(type(decoded) == "table", decode_error or "invalid label state: " .. path)
+    check_state_fields(decoded, path)
+    if type(decoded.state) == "table" then
+        check_state_fields(decoded.state, path)
+    end
     return decoded, contents
 end
 
@@ -190,10 +207,12 @@ local function update_locked(path, staged, target, slot, value)
     local was_default = state.written == live.label and state.base ~= nil and composed_label(state) == ""
     if state.written ~= nil and trim_label(state.written) ~= live.label then
         local prefix = icon_prefix(state)
-        local separator = prefix .. " "
         state.base = live.label
-        if prefix ~= "" and live.label:sub(1, #separator) == separator then
-            state.base = live.label:sub(#separator + 1)
+        if prefix ~= "" and live.label:sub(1, #prefix) == prefix then
+            state.base = live.label:sub(#prefix + 1)
+            if state.base:sub(1, 1) == " " then
+                state.base = state.base:sub(2)
+            end
         end
         state.renamed = true
     elseif state.base == nil then
