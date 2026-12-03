@@ -58,9 +58,19 @@ methods["com.superlogical.terminal.pwd"] = function(args)
     return { pwd = pwd and pwd[assert(args.block_id, "block_id is required")] }
 end
 
+-- A world may override individual commands, so a case can fail one (`hostname`)
+-- while every other command still runs. Worlds without "exec" behave as before.
+local function exec(argv)
+    local override = world.exec and world.exec[argv[1]]
+    if override then
+        return override
+    end
+    return stub.exec(argv)
+end
+
 rex = {
     args = {},
-    exec = stub.exec,
+    exec = exec,
     json = { decode = stub.decode, encode = stub.encode },
     log = function(level, message)
         logs[#logs + 1] = level .. " " .. message

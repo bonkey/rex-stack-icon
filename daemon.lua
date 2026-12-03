@@ -37,9 +37,15 @@ local function read_config()
     file:close()
     local chunk, load_error = loadfile(path)
     if not chunk then
-        error("rex-stack-icon: " .. load_error, 0)
+        warn("cannot read config: " .. tostring(load_error))
+        return {}
     end
-    return chunk()
+    local loaded, config = pcall(chunk)
+    if not loaded then
+        warn("cannot read config: " .. tostring(config))
+        return {}
+    end
+    return config
 end
 
 local options = require("init").setup(read_config())
@@ -48,10 +54,22 @@ local options = require("init").setup(read_config())
 local function local_hosts()
     local hosts = { [""] = true, localhost = true }
     local result = rex.exec({ "hostname" })
-    local name = result and result.ok and result.stdout:gsub("%s+$", ""):lower() or ""
+    local name = ""
+    if result and result.ok and type(result.stdout) == "string" then
+        name = result.stdout:gsub("%s+$", ""):lower()
+    end
     if name ~= "" then
         hosts[name] = true
         hosts[name:match("^[^.]*")] = true
+    else
+        local detail = "empty output"
+        if result and type(result.stderr) == "string" then
+            local trimmed = result.stderr:match("^%s*(.-)%s*$")
+            if trimmed ~= "" then
+                detail = trimmed
+            end
+        end
+        warn("cannot resolve the machine hostname: " .. detail)
     end
     return hosts
 end
