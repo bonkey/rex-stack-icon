@@ -564,6 +564,7 @@ end)
 
 local publish_failure_cases = {
     { name = "an invalid record", record = [[{"invalid":]], purpose = [["ship"]], message = "invalid JSON" },
+    -- fails at the JSON decode check, before the lock is taken
     { name = "invalid purpose JSON", record = [[{"purpose":"draft"}]], purpose = [[ship]], message = "invalid JSON" },
 }
 
@@ -580,5 +581,30 @@ for _, case in ipairs(publish_failure_cases) do
         equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
     end)
 end
+
+run("a failed rename inside the lock preserves the record and releases the lock", function()
+    local test = fixture("session:publish-locked-failure", "work")
+    local old = [[{"purpose":"draft"}]]
+    write(test.path, old)
+    local rename = os.rename
+    os.rename = function(from, to)
+        if to == test.path then
+            return nil, "could not replace record"
+        end
+        return rename(from, to)
+    end
+
+    local ok, err
+    local completed = pcall(function()
+        ok, err = require("label").publish_purpose("session:publish-locked-failure", [["ship"]])
+    end)
+    os.rename = rename
+
+    equal(completed, true)
+    equal(ok, nil)
+    assert(err:find("could not replace record", 1, true), err)
+    equal(read(test.path), old)
+    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+end)
 
 print(test_count .. " label tests passed")
