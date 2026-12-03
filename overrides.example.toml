@@ -1,0 +1,12 @@
+# Copy to ~/.config/rex/rex-stack-icon/overrides.toml
+# One entry per line: repository name, checkout folder name or path glob = icon.
+# First match wins. An empty icon clears the icon for that repository.
+
+# by repository name (a linked worktree matches its main checkout's name)
+"my-kmp-app" = "🤖"
+
+# by path glob (~/ is expanded)
+"~/Projects/work/*" = "💼"
+
+# hide the icon
+"dotfiles" = ""

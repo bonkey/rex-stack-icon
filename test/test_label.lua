@@ -2,70 +2,15 @@ local home = assert(os.getenv("HOME"), "run with an isolated HOME")
 local directory = home .. "/.local/state/rex/labels"
 local context_id = "session:other"
 
-local function quote(argument)
-    return "'" .. argument:gsub("'", "'\\''") .. "'"
-end
-
-local function exec(argv)
-    if argv[1] == "sleep" then
-        return { ok = true, code = 0, stderr = "" }
-    end
-    local quoted = {}
-    for index, argument in ipairs(argv) do
-        quoted[index] = quote(argument)
-    end
-    local status, kind, code = os.execute(table.concat(quoted, " ") .. " 2>/dev/null")
-    if type(status) == "number" then
-        return { ok = status == 0, code = status / 256, stderr = "" }
-    end
-    return { ok = status == true, code = code or (kind == "exit" and 0 or 1), stderr = "" }
-end
+package.path = "test/?.lua;" .. package.path
+local stub = require("rex_stub")
+local exec, read, write = stub.exec, stub.read, stub.write
+local decode, encode = stub.decode, stub.encode
 
 assert(exec({ "mkdir", "-p", directory }).ok)
 
 local function equal(actual, expected)
     assert(actual == expected, ("expected %s, got %s"):format(tostring(expected), tostring(actual)))
-end
-
-local function read(path)
-    local file = assert(io.open(path, "rb"))
-    local contents = assert(file:read("*a"))
-    assert(file:close())
-    return contents
-end
-
-local function write(path, contents)
-    local file = assert(io.open(path, "wb"))
-    assert(file:write(contents))
-    assert(file:close())
-end
-
-local function decode(contents)
-    local pipe = assert(io.popen("python3 test/json_decode.py " .. quote(contents)))
-    local source = pipe:read("*a")
-    pipe:close()
-    if source == "" then
-        return nil, "invalid JSON"
-    end
-    return assert((loadstring or load)(source))()
-end
-
-local function encode(value)
-    if type(value) == "string" then
-        local escaped = value:gsub('[%z\1-\31\\"]', function(byte)
-            return ('\\u%04x'):format(byte:byte())
-        end)
-        return '"' .. escaped .. '"'
-    end
-    if type(value) ~= "table" then
-        return tostring(value)
-    end
-    local fields = {}
-    for key, child in pairs(value) do
-        fields[#fields + 1] = encode(key) .. ":" .. encode(child)
-    end
-    table.sort(fields)
-    return "{" .. table.concat(fields, ",") .. "}"
 end
 
 local function saved(test)
