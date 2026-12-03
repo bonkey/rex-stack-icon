@@ -242,7 +242,8 @@ def override(root):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             text = handle.read()
-    except OSError:
+    except OSError as error:
+        log("ignoring %s: cannot read: %s" % (path, error))
         return None
     lines = text.split("\n")
     if lines and lines[-1] == "":

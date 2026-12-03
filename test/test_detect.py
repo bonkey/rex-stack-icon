@@ -235,6 +235,24 @@ class OverrideTest(Fixtures):
         support.write_overrides(self.home, '"case*" = "🏒"\nthis is not toml\n')
         self.assertEqual(self.fixture("go.mod"), "🐹")
 
+    def test_an_unreadable_file_is_ignored_whole(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read a 000 file")
+        support.write_overrides(self.home, '"case*" = "🏒"\n')
+        path = os.path.join(support.config_dir(self.home), "overrides.toml")
+        os.chmod(path, 0o000)
+        self.addCleanup(os.chmod, path, 0o644)
+        folder = support.make_repo(os.path.join(self.work, "case-unreadable"))
+        support.write(os.path.join(folder, "go.mod"))
+        returncode, out, err = support.run_logged(
+            ["--detect", folder, "--icons", "emoji"],
+            support.environment(self.home),
+        )
+        self.assertEqual(returncode, 0)
+        self.assertEqual(out, "🐹\n")
+        self.assertIn("cannot read", err)
+        self.assertIn(path, err)
+
 
 class OutsideACheckoutTest(Fixtures):
     """A folder that is not a git checkout is not a project. A home directory
