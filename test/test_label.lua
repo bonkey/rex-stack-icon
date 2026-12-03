@@ -37,8 +37,8 @@ local function write(path, contents)
     assert(file:close())
 end
 
--- Rex owns the JSON codec. Use explicit JSON fixtures and compare the entire
--- value passed to its encoder, including fields owned by other plugins.
+-- Rex owns the JSON codec. Match encoded label fields to explicit fixtures.
+-- The tests check fields owned by other plugins in the file itself.
 local function same_value(left, right)
     if type(left) ~= "table" or type(right) ~= "table" then
         return left == right
@@ -77,7 +77,14 @@ local function fixture(id, live)
     rex = {
         args = {},
         session_id = context_id,
-        exec = exec,
+        exec = function(argv)
+            local result = exec(argv)
+            local lock = path .. ".lock"
+            if test.release_on_contention and argv[1] == "mkdir" and argv[4] == lock and not result.ok then
+                assert(exec({ "rmdir", lock }).ok)
+            end
+            return result
+        end,
         json = {
             decode = function(contents)
                 local key = contents:match('^%s*"([%w_]+)"%s*$')
@@ -321,6 +328,19 @@ run("a persistence error is returned before changing the live label", function()
     equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
 end)
 
+run("a contender retries when the owner releases the lock", function()
+    local test = fixture("session:contender", "work")
+    local document = [[{"base":"work","pr":"↗","written":"↗ work"}]]
+    test.documents[document] = { base = "work", pr = "↗", written = "↗ work" }
+    test.release_on_contention = true
+    assert(exec({ "mkdir", test.path .. ".lock" }).ok)
+
+    assert(require("label").update("session:contender", "pr", "↗"))
+
+    equal(test.live, "↗ work")
+    equal(read(test.path), document)
+end)
+
 run("written records the label Rex restored", function()
     local test = fixture("session:default", "custom")
     test.default_label = "quiet-meadow"
@@ -335,4 +355,4 @@ run("written records the label Rex restored", function()
     equal(read(test.path), restored)
 end)
 
-print("10 label tests passed")
+print("11 label tests passed")

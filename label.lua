@@ -11,17 +11,20 @@ local function checked_command(argv)
 end
 
 local function acquire_lock(path)
-    for attempt = 1, 11 do
-        local result = command({ "mkdir", "-m", "700", path })
+    local result
+    for attempt = 0, 10 do
+        if attempt > 0 then
+            checked_command({ "sleep", "0.05" })
+        end
+        result = command({ "mkdir", "-m", "700", path })
         if result.ok then
             return
         end
-        assert(command({ "test", "-d", path }).ok, "cannot lock " .. path .. ": " .. result.stderr)
-        if attempt < 11 then
-            checked_command({ "sleep", "0.05" })
-        end
     end
-    error("session label is locked: " .. path, 0)
+    if command({ "test", "-d", path }).ok then
+        error("session label is locked: " .. path, 0)
+    end
+    error("cannot lock " .. path .. ": " .. result.stderr, 0)
 end
 
 -- Rex's Lua JSON tables lose nulls and cannot distinguish empty arrays
@@ -142,6 +145,7 @@ local function update_locked(path, pending_path, session_id, slot, value)
     if composed ~= live.label then
         local result = assert(rex.session.set_label({ session_id = session_id, label = composed }))
         -- The server can trim whitespace or restore its default for a blank label.
+        -- A newer revision may contain a manual rename for the next update to handle.
         local updated = view_session(session_id)
         if updated.label ~= composed and (result.revision == nil or result.revision == updated.revision) then
             state.written = updated.label
