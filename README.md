@@ -28,6 +28,40 @@ It joins the stack icon and PR emoji, then adds a space and the base title.
 An empty value clears an icon slot. After a manual rename, the helper keeps
 the user's title and continues to accept icon updates.
 
+### Publish a worktree purpose
+
+The worktree opener stores its `purpose` in the same record. Lua callers use
+`require("label").publish_purpose(session_id, purpose_json)`, where
+`purpose_json` is any JSON value as text, such as `'{"title":"ship"}'`. It
+replaces only the `purpose` member, keeps the label slots and other members,
+and returns `true` or `nil, error_message`.
+
+### Lock protocol for external writers
+
+Any other writer of `~/.local/state/rex/labels/<session-id>.json`, such as the
+opener's `scaffold.sh`, must follow the protocol `label.lua` uses. Otherwise a
+concurrent read, modify and write can drop the other writer's fields.
+
+1. Create the lock with `mkdir -m 700 <session-id>.json.lock` in the labels
+   directory. `mkdir` fails while another writer holds it; retry briefly, then
+   give up and report that the session label is locked.
+2. Read the record after taking the lock.
+3. Write the full replacement record to `pending.json` inside the lock
+   directory. Keep every top-level member you do not own as its original JSON.
+4. Rename `pending.json` over `<session-id>.json`.
+5. Remove the lock directory with `rmdir`, also on failure, after removing any
+   leftover `pending.json`.
+
+```sh
+labels="$HOME/.local/state/rex/labels"
+lock="$labels/$session.json.lock"
+mkdir -p -m 700 "$labels"
+mkdir -m 700 "$lock" || exit 1  # retry briefly before giving up
+trap 'rm -f "$lock/pending.json"; rmdir "$lock"' EXIT
+# read "$labels/$session.json", then write the new record to "$lock/pending.json"
+mv "$lock/pending.json" "$labels/$session.json"
+```
+
 ### Recover a stale lock
 
 A writer killed during an update can leave
