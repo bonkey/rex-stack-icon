@@ -116,6 +116,12 @@ local function show_icon(session_id, url)
         warn("detector failed for " .. folder .. ": " .. tostring(result and result.stderr or exec_error))
         return
     end
+    -- A successful run can still report a diagnostic, such as an unknown icon
+    -- set or an unparsable overrides.toml line; pass it on to the log.
+    local diagnostic = (result.stderr or ""):gsub("%s+$", "")
+    if diagnostic ~= "" then
+        warn(diagnostic)
+    end
     local icon = result.stdout:gsub("\n$", "")
     local ok, update_error = label.update(session_id, "stack", icon)
     if not ok then
