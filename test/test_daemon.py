@@ -44,13 +44,19 @@ class DaemonTest(unittest.TestCase):
         the fixture folder (whose path needs no encoding)."""
         return "file://localhost" + self.work + "/" + tail
 
-    def use_icons(self, name):
-        support.write(os.path.join(support.config_dir(self.home), "config.lua"), 'return { icons = "%s" }\n' % name)
+    def use_config(self, text):
+        support.write(os.path.join(support.config_dir(self.home), "config.lua"), text)
 
-    def run_daemon(self, sessions, listed, events=()):
+    def use_icons(self, name):
+        self.use_config('return { icons = "%s" }\n' % name)
+
+    def run_daemon(self, sessions, listed, events=(), exec_stub=None):
         world = os.path.join(self.work, "world.json")
+        payload = {"sessions": sessions, "listed": listed, "events": list(events)}
+        if exec_stub is not None:
+            payload["exec"] = exec_stub
         with open(world, "w", encoding="utf-8") as handle:
-            json.dump({"sessions": sessions, "listed": listed, "events": list(events)}, handle)
+            json.dump(payload, handle)
         env = support.environment(
             self.home,
             PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
@@ -161,6 +167,51 @@ class DaemonTest(unittest.TestCase):
         overrides = support.write_overrides(self.home, "not a line\n")
         _, logs = self.run_daemon(self.one_session(self.url("go-app")), ["session:one"])
         self.assertIn("ignoring " + overrides + ": cannot parse line: not a line", "\n".join(logs))
+
+    def test_a_malformed_config_falls_back_to_the_default_icon_and_warns(self):
+        cases = [
+            ("local broken =\n", "cannot read config: "),
+            ("error('boom')\n", "cannot read config: "),
+        ]
+        for config, warning in cases:
+            with self.subTest(config=config):
+                self.use_config(config)
+                labels, logs = self.run_daemon(self.one_session(self.url("go-app")), ["session:one"])
+                self.assertEqual(labels[-1], {"session:one": NERD_GO + " work"})
+                self.assertTrue(any(warning in line for line in logs), logs)
+
+    def test_a_config_with_the_wrong_shape_falls_back_to_the_default_icon_and_warns(self):
+        cases = [
+            ('return "nope"\n', "warn rex-stack-icon: options must be a table"),
+            ("return { icons = 5 }\n", "warn rex-stack-icon: icons must be a string"),
+        ]
+        for config, warning in cases:
+            with self.subTest(config=config):
+                self.use_config(config)
+                labels, logs = self.run_daemon(self.one_session(self.url("go-app")), ["session:one"])
+                self.assertEqual(labels[-1], {"session:one": NERD_GO + " work"})
+                self.assertIn(warning, logs)
+
+    def test_a_hostname_failure_warns_and_still_labels_sessions(self):
+        cases = [
+            (
+                {"ok": False, "stdout": "", "stderr": "hostname: command not found\n"},
+                "warn rex-stack-icon: cannot resolve the machine hostname: hostname: command not found",
+            ),
+            (
+                {"ok": True, "stdout": "", "stderr": ""},
+                "warn rex-stack-icon: cannot resolve the machine hostname: empty output",
+            ),
+        ]
+        for override, warning in cases:
+            with self.subTest(override=override):
+                labels, logs = self.run_daemon(
+                    self.one_session(self.url("go-app")),
+                    ["session:one"],
+                    exec_stub={"hostname": override},
+                )
+                self.assertEqual(labels[-1], {"session:one": NERD_GO + " work"})
+                self.assertIn(warning, logs)
 
 
 if __name__ == "__main__":
