@@ -151,6 +151,17 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(labels[-1], {"session:one": "🐹 work"})
         self.assertIn("warn rex-stack-icon: detector failed for " + self.notes + ": broken\n", logs)
 
+    def test_an_unknown_icon_set_falls_back_to_nerd_and_is_logged(self):
+        self.use_icons("runes")
+        labels, logs = self.run_daemon(self.one_session(self.url("go-app")), ["session:one"])
+        self.assertEqual(labels[-1], {"session:one": NERD_GO + " work"})
+        self.assertIn('icons = "runes" is not one of emoji, nerd; using "nerd"', "\n".join(logs))
+
+    def test_an_unparsable_override_line_is_logged(self):
+        overrides = support.write_overrides(self.home, "not a line\n")
+        _, logs = self.run_daemon(self.one_session(self.url("go-app")), ["session:one"])
+        self.assertIn("ignoring " + overrides + ": cannot parse line: not a line", "\n".join(logs))
+
 
 if __name__ == "__main__":
     unittest.main()

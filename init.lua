@@ -4,7 +4,7 @@
 -- returns and gives back the options daemon.lua runs with:
 --
 --   icons  "nerd" (default) or "emoji": the icon set the detector reports.
---          An unknown name keeps the default; the detector logs it.
+--          An unknown name keeps the default; the daemon logs the detector's diagnostic.
 local M = {}
 
 local defaults = { icons = "nerd" }
