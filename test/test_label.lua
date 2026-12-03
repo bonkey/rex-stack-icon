@@ -14,8 +14,11 @@ local function exec(argv)
     for index, argument in ipairs(argv) do
         quoted[index] = quote(argument)
     end
-    local status = os.execute(table.concat(quoted, " ") .. " 2>/dev/null")
-    return { ok = status == 0, code = status / 256, stderr = "" }
+    local status, kind, code = os.execute(table.concat(quoted, " ") .. " 2>/dev/null")
+    if type(status) == "number" then
+        return { ok = status == 0, code = status / 256, stderr = "" }
+    end
+    return { ok = status == true, code = code or (kind == "exit" and 0 or 1), stderr = "" }
 end
 
 assert(exec({ "mkdir", "-p", directory }).ok)
@@ -44,7 +47,7 @@ local function decode(contents)
     if source == "" then
         return nil, "invalid JSON"
     end
-    return assert(loadstring(source))()
+    return assert((loadstring or load)(source))()
 end
 
 local function encode(value)
@@ -245,6 +248,34 @@ for _, case in ipairs(rename_cases) do
     end)
 end
 
+run("a manual rename without a separator recovers the base title", function()
+    local test = fixture("session:tight", "🍏↗title")
+    write(test.path, [[{"base":"work","stack":"🍏","pr":"↗","written":"🍏↗ work"}]])
+
+    assert(require("label").update("session:tight", "base", "automatic title"))
+
+    local state = saved(test)
+    equal(state.base, "title")
+    equal(state.written, "🍏↗ title")
+    equal(state.renamed, true)
+    equal(test.live, "🍏↗ title")
+    equal(test.set_count, 1)
+end)
+
+run("a manual rename to the icons alone gives an empty base", function()
+    local test = fixture("session:icons", "🍏↗")
+    write(test.path, [[{"base":"work","stack":"🍏","pr":"↗","written":"🍏↗ work"}]])
+
+    assert(require("label").update("session:icons", "base", "automatic title"))
+
+    local state = saved(test)
+    equal(state.base, "")
+    equal(state.written, "🍏↗")
+    equal(state.renamed, true)
+    equal(test.live, "🍏↗")
+    equal(test.set_count, 0)
+end)
+
 local json_cases = {
     { name = "boolean", args = [[{"session":"session:boolean","slot":"base","value":"true"}]],
         session = "session:boolean", expected = "true" },
@@ -398,6 +429,60 @@ run("a persistence error is returned before changing the live label", function()
     equal(read(test.path), raw)
     equal(#test.calls, 0)
     equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+end)
+
+local invalid_field_cases = {
+    { name = "numeric base", raw = [[{"base":7,"written":"🍏 work"}]] },
+    { name = "object stack", raw = [[{"base":"work","stack":{},"written":"🍏 work"}]] },
+    { name = "array pr", raw = [[{"base":"work","pr":[],"written":"🍏 work"}]] },
+    { name = "boolean written", raw = [[{"base":"work","written":true}]] },
+}
+
+for _, case in ipairs(invalid_field_cases) do
+    run("a non-string " .. case.name .. " field is a persistence error", function()
+        local test = fixture("session:field", "🍏 work")
+        write(test.path, case.raw)
+
+        local ok, err = require("label").update("session:field", "stack", "🦀")
+
+        equal(ok, nil)
+        assert(err:find(test.path, 1, true), err)
+        assert(not err:find("attempt to", 1, true), err)
+        equal(read(test.path), case.raw)
+        equal(#test.calls, 0)
+        equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+    end)
+end
+
+run("a non-string pending state field is a persistence error naming its file", function()
+    local test = fixture("session:pending-field", "🍏 work")
+    local raw = [[{"base":"work","stack":"🍏","written":"🍏 work"}]]
+    local pending_raw = [[{"state":{"base":7},"revision":2}]]
+    write(test.path, raw)
+    write(test.path .. ".pending", pending_raw)
+
+    local ok, err = require("label").update("session:pending-field", "stack", "🦀")
+
+    equal(ok, nil)
+    assert(err:find(test.path .. ".pending", 1, true), err)
+    assert(not err:find("attempt to", 1, true), err)
+    equal(read(test.path), raw)
+    equal(read(test.path .. ".pending"), pending_raw)
+    equal(#test.calls, 0)
+    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+end)
+
+run("null state fields are accepted like absent fields", function()
+    local test = fixture("session:nulls", "work")
+    write(test.path, [[{"base":null,"stack":null,"pr":null,"written":null}]])
+
+    assert(require("label").update("session:nulls", "stack", "🍏"))
+
+    local state = saved(test)
+    equal(state.base, "work")
+    equal(state.stack, "🍏")
+    equal(state.written, "🍏 work")
+    equal(test.live, "🍏 work")
 end)
 
 run("a contender retries when the owner releases the lock", function()
