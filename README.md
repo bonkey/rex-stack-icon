@@ -34,13 +34,14 @@ A writer killed during an update can leave
 `~/.local/state/rex/labels/<session-id>.json.lock/` behind. Make sure all label
 writers for that session have exited, including writers waiting on the lock.
 Remove `pending.json` inside the lock directory if present, then remove the
-empty lock directory with `rmdir`. Keep the session's `.json` record. Retry
-the update so the helper can reconcile the current live label.
+empty lock directory with `rmdir`. Keep the session's `.json` and
+`.json.pending` files. Retry the update so the helper can reconcile any
+pending label write against the live session.
 
 ### Test
 
-Set `LUA_BIN` to a host Lua 5.1 interpreter and `TMPDIR` to a temporary
-directory inside the worktree.
+The Rex stub uses Python 3 to decode JSON. Set `LUA_BIN` to a host Lua 5.1
+interpreter and `TMPDIR` to a temporary directory inside the worktree.
 
 ```sh
 LABEL_TEST_HOME=$(mktemp -d "${TMPDIR%/}/rex-label.XXXXXX") &&

@@ -68,13 +68,13 @@ local function other_members(contents)
     return members
 end
 
-local function read_state(path)
+local function read_document(path)
     local file, open_error = io.open(path, "rb")
     if not file then
         local exists = command({ "test", "-e", path })
         local symlink = command({ "test", "-L", path })
         if exists.code == 1 and symlink.code == 1 then
-            return {}, {}
+            return nil
         end
         error(open_error, 0)
     end
@@ -85,16 +85,12 @@ local function read_state(path)
     assert(contents:match("^%s*{"), "label state must be a JSON object: " .. path)
     local decoded, decode_error = rex.json.decode(contents)
     assert(type(decoded) == "table", decode_error or "invalid label state: " .. path)
-    local state = {}
-    for key in pairs(label_fields) do
-        state[key] = decoded[key]
-    end
-    return state, other_members(contents)
+    return decoded, contents
 end
 
-local function stage_state(path, state, members)
+local function write_document(path, state, members)
     local contents = assert(rex.json.encode(state))
-    if #members > 0 then
+    if members and #members > 0 then
         contents = contents:sub(1, -2) .. "," .. table.concat(members, ",") .. "}"
     end
     local file = assert(io.open(path, "wb"))
@@ -104,8 +100,7 @@ local function stage_state(path, state, members)
     assert(closed, close_error)
 end
 
-local function view_session(session_id)
-    local view = assert(rex.session.view({ session_id = session_id }))
+local function check_view(view, session_id)
     assert(type(view.label) == "string", "Rex returned no label for " .. session_id)
     return view
 end
@@ -114,10 +109,79 @@ local function icon_prefix(state)
     return (state.stack or "") .. (state.pr or "")
 end
 
-local function update_locked(path, pending_path, session_id, slot, value)
-    local state, members = read_state(path)
-    local live = view_session(session_id)
-    if state.written ~= nil and state.written ~= live.label then
+-- Rex trims Unicode White_Space at both ends before applying the label.
+local unicode_space = {
+    ["\194\133"] = true, ["\194\160"] = true, ["\225\154\128"] = true,
+    ["\226\128\168"] = true, ["\226\128\169"] = true, ["\226\128\175"] = true,
+    ["\226\129\159"] = true, ["\227\128\128"] = true,
+}
+for byte = 128, 138 do
+    unicode_space[string.char(226, 128, byte)] = true
+end
+
+local function trim_label(label)
+    local first, last
+    for start, character, finish in label:gmatch("()([%z\1-\255][\128-\191]*)()") do
+        if not unicode_space[character] and not character:match("^%s$") then
+            first = first or start
+            last = finish - 1
+        end
+    end
+    return first and label:sub(first, last) or ""
+end
+
+local function composed_label(state)
+    local prefix = icon_prefix(state)
+    local base = trim_label(state.base)
+    return trim_label(prefix == "" and base or (prefix .. " " .. base))
+end
+
+local function replace_document(staged, destination, document, members)
+    write_document(staged, document, members)
+    assert(os.rename(staged, destination))
+end
+
+local function applied_state(pending, live)
+    local state = pending.state
+    if state.written ~= "" then
+        if pending.revision ~= nil or state.written == live.label then
+            return state
+        end
+    elseif pending.revision ~= nil and pending.revision == live.revision then
+        -- Only Rex knows the generated default. An equal revision identifies it.
+        state.written = live.label
+        return state
+    end
+end
+
+local function update_locked(path, staged, target, slot, value)
+    local decoded, contents = read_document(path)
+    local state = {}
+    for key in pairs(label_fields) do
+        state[key] = decoded and decoded[key]
+    end
+    local members = contents and other_members(contents)
+    local pending_path = path .. ".pending"
+    local pending = read_document(pending_path)
+    local live, view_error = rex.session.view(target)
+    if not live and tostring(view_error):find("stream is not attached to session " .. target.session_id, 1, true) then
+        local attached = assert(rex.session.attach(target))
+        target.attached_here = true
+        live = attached.view
+    end
+    check_view(assert(live, view_error), target.session_id)
+
+    if pending then
+        local recovered = applied_state(pending, live)
+        if recovered then
+            replace_document(staged, path, recovered, members)
+            state = recovered
+        end
+        checked_command({ "rm", "-f", pending_path })
+    end
+
+    local was_default = state.written == live.label and state.base ~= nil and composed_label(state) == ""
+    if state.written ~= nil and trim_label(state.written) ~= live.label then
         local prefix = icon_prefix(state)
         local separator = prefix .. " "
         state.base = live.label
@@ -129,6 +193,7 @@ local function update_locked(path, pending_path, session_id, slot, value)
         state.base = live.label
     end
 
+    value = trim_label(value)
     if slot == "base" then
         if not state.renamed then
             state.base = value
@@ -137,23 +202,23 @@ local function update_locked(path, pending_path, session_id, slot, value)
         state[slot] = value ~= "" and value or nil
     end
 
-    local prefix = icon_prefix(state)
-    local composed = prefix ~= "" and (prefix .. " " .. state.base) or state.base
-    state.written = composed
-    stage_state(pending_path, state, members)
-
-    if composed ~= live.label then
-        local result = assert(rex.session.set_label({ session_id = session_id, label = composed }))
-        -- The server can trim whitespace or restore its default for a blank label.
-        -- A newer revision may contain a manual rename for the next update to handle.
-        local updated = view_session(session_id)
-        if updated.label ~= composed and (result.revision == nil or result.revision == updated.revision) then
-            state.written = updated.label
-            stage_state(pending_path, state, members)
-        end
+    local composed = composed_label(state)
+    state.written = composed == "" and was_default and live.label or composed
+    if state.written == live.label then
+        replace_document(staged, path, state, members)
+        return
     end
 
-    assert(os.rename(pending_path, path))
+    -- Publish the intent before calling Rex and keep it across failed reads or renames.
+    pending = { state = state }
+    replace_document(staged, pending_path, pending)
+    local result = assert(rex.session.set_label({ session_id = target.session_id, label = composed }))
+    pending.revision = result.revision
+    replace_document(staged, pending_path, pending)
+    local updated = check_view(assert(rex.session.view({ session_id = target.session_id })), target.session_id)
+    local applied = assert(applied_state(pending, updated), "Rex default label could not be confirmed")
+    replace_document(staged, path, applied, members)
+    checked_command({ "rm", "-f", pending_path })
 end
 
 function label.update(session_id, slot, value)
@@ -175,27 +240,30 @@ function label.update(session_id, slot, value)
     local directory = home .. "/.local/state/rex/labels"
     local path = directory .. "/" .. session_id .. ".json"
     local lock = path .. ".lock"
-    local pending = lock .. "/pending.json"
+    local staged = lock .. "/pending.json"
+    local target = { session_id = session_id }
     local locked = false
     local ok, update_error = pcall(function()
         checked_command({ "mkdir", "-p", "-m", "700", directory })
         acquire_lock(lock)
         locked = true
-        update_locked(path, pending, session_id, slot, value)
+        update_locked(path, staged, target, slot, value)
     end)
 
-    if locked then
-        local released, release_error = pcall(function()
-            local removed, remove_error = pcall(checked_command, { "rm", "-f", pending })
-            checked_command({ "rmdir", lock })
-            assert(removed, remove_error)
-        end)
-        if not released then
-            if not ok then
-                return nil, tostring(update_error) .. "\n" .. tostring(release_error)
-            end
-            return nil, tostring(release_error)
+    local function record_cleanup(cleaned, cleanup_error)
+        if not cleaned then
+            update_error = ok and tostring(cleanup_error) or (tostring(update_error) .. "\n" .. tostring(cleanup_error))
+            ok = false
         end
+    end
+    if target.attached_here then
+        record_cleanup(pcall(function()
+            assert(rex.session.detach({ session_id = session_id }))
+        end))
+    end
+    if locked then
+        record_cleanup(pcall(checked_command, { "rm", "-f", staged }))
+        record_cleanup(pcall(checked_command, { "rmdir", lock }))
     end
     if not ok then
         return nil, tostring(update_error)

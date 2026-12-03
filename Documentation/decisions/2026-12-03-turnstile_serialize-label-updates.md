@@ -3,7 +3,7 @@ title: Serialize Rex session label updates
 id: 2026-12-03-turnstile
 date: 2026-12-03
 areas: [rex, labels]
-references: []
+references: [2026-12-03-acorn]
 tldr: One directory lock per session protects the live label update and its JSON record.
 ---
 
