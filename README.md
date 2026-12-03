@@ -15,11 +15,19 @@ It is the Rex counterpart of [herdr-stack-icon](https://github.com/bonkey/herdr-
 2. Set it up. Optionally copy `config.example.lua` to
    `~/.config/rex/rex-stack-icon/config.lua` and `overrides.example.toml` to
    `~/.config/rex/rex-stack-icon/overrides.toml` and edit them (see
-   [Configuration](#configuration)). To have Rex check the options whenever it
+   [Configuration](#configuration)). The config file is optional: without it the
+   plugin runs with the defaults. To have Rex check the options whenever it
    loads its own config, add this to `~/.config/rex/init.lua` and reload it:
 
    ```lua
-   require("rex-stack-icon.init").setup(dofile(os.getenv("HOME") .. "/.config/rex/rex-stack-icon/config.lua"))
+   local path = os.getenv("HOME") .. "/.config/rex/rex-stack-icon/config.lua"
+   local file = io.open(path, "r")
+   local options = nil
+   if file then
+     file:close()
+     options = dofile(path)
+   end
+   require("rex-stack-icon.init").setup(options)
    ```
 
    ```sh
