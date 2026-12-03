@@ -126,19 +126,16 @@ class DaemonTest(unittest.TestCase):
 
     def test_unusable_reports_leave_the_label_in_place(self):
         self.use_icons("emoji")
-        cases = {
-            "nonlocal host": self.url("swift%20app+x").replace("localhost", "elsewhere.example"),
-            "bad percent escape": self.url("swift%2"),
-            "not a file URL": "https://localhost" + self.swift_app,
-            "relative path": "file:swift%20app+x",
-            "missing folder": self.url("gone"),
-            "missing pwd": None,
-        }
-        for name, pwd in cases.items():
-            with self.subTest(name):
-                event = self.pwd_changed(pwd)
-                labels, _ = self.run_daemon(self.one_session(self.url("go-app")), ["session:one"], [event])
-                self.assertEqual(labels[-1], {"session:one": "🐹 work"})
+        events = [
+            self.pwd_changed(self.url("swift%20app+x").replace("localhost", "elsewhere.example")),
+            self.pwd_changed(self.url("swift%2")),
+            self.pwd_changed("https://localhost" + self.swift_app),
+            self.pwd_changed("file:swift%20app+x"),
+            self.pwd_changed(self.url("gone")),
+            self.pwd_changed(None),
+        ]
+        labels, _ = self.run_daemon(self.one_session(self.url("go-app")), ["session:one"], events)
+        self.assertEqual(labels, [{"session:one": "🐹 work"}] * 7)
 
     def test_an_override_decides_the_icon(self):
         support.write_overrides(self.home, '"go-app" = "🏒"\n')

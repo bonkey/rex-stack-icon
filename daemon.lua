@@ -51,7 +51,7 @@ local function local_hosts()
     local name = result and result.ok and result.stdout:gsub("%s+$", ""):lower() or ""
     if name ~= "" then
         hosts[name] = true
-        hosts[name:match("^[^.]+")] = true
+        hosts[name:match("^[^.]*")] = true
     end
     return hosts
 end
