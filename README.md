@@ -48,16 +48,22 @@ concurrent read, modify and write can drop the other writer's fields.
 2. Read the record after taking the lock.
 3. Write the full replacement record to `pending.json` inside the lock
    directory. Keep every top-level member you do not own as its original JSON.
-4. Rename `pending.json` over `<session-id>.json`.
-5. Remove the lock directory with `rmdir`, also on failure, after removing any
-   leftover `pending.json`.
+4. Rename `pending.json` over `<session-id>.json`. Only do this once the staged
+   write succeeded; a failed write must not replace the record.
+5. Remove the lock directory with `rmdir` on success, failure, or interruption
+   by SIGINT/SIGTERM, after removing any leftover `pending.json`. Install the
+   cleanup as an EXIT trap and trap INT/TERM to exit, since POSIX shells skip
+   EXIT traps when a signal kills the shell.
 
 ```sh
 labels="$HOME/.local/state/rex/labels"
 lock="$labels/$session.json.lock"
 mkdir -p -m 700 "$labels"
-mkdir -m 700 "$lock" || exit 1  # retry briefly before giving up
-trap 'rm -f "$lock/pending.json"; rmdir "$lock"' EXIT
+mkdir -m 700 "$lock" || exit 1  # retry briefly before giving up; no lock taken yet
+set -e  # any failure below aborts before the rename
+cleanup() { rm -f "$lock/pending.json"; rmdir "$lock"; }
+trap cleanup EXIT
+trap 'exit 1' INT TERM  # exiting runs the EXIT cleanup even on a signal
 # read "$labels/$session.json", then write the new record to "$lock/pending.json"
 mv "$lock/pending.json" "$labels/$session.json"
 ```
