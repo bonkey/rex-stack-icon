@@ -1,342 +1,311 @@
-local label = {}
-local state_fields = { "base", "stack", "pr", "written" }
-local label_fields = { renamed = true }
-for _, key in ipairs(state_fields) do
-    label_fields[key] = true
-end
-local purpose_field = { purpose = true }
-local invalid_session = "session must be a stable Rex session ID"
+-- The shared Rex session label: a base name with glyph slots in front of it.
+--
+-- Several writers share one session label: the stack icon, the pull request
+-- state and the generated title. Each owns one slot, and this file is the only
+-- thing that turns the slots into the label Rex shows, so copy it byte-for-byte
+-- into every repository that writes a slot.
+--
+--   rex do label.lua session=<session id> slot=pr value=<glyph>
+--   rex do label.lua --args '{"session":"<session id>","slot":"pr","value":""}'
+--
+-- or, from Lua, local label = dofile("label.lua"); label.update(id, slot, value).
+--
+-- Each session keeps one file, ~/.local/state/rex/labels/<session id>.json:
+--
+--   base      the name the glyphs stand in front of
+--   stack     the stack icon glyph
+--   pr        the pull request glyph
+--   written   the label this file last gave Rex
+--   renamed   true once somebody renamed the session by hand
+--   purpose   kept as found; another writer owns it
+--
+-- The label is the nonempty glyphs, stack then pr, adjoined, then one space
+-- and the base; with no glyph it is the base alone. A label that no longer
+-- reads what this file last wrote was renamed by hand: the old glyphs are
+-- stripped from its front, what remains becomes the base, and from then on
+-- the base is the person's, not a writer's.
+--
+-- Every write to a session's file holds the session lock, the directory
+-- <session id>.json.lock beside it, from before it reads the file and the
+-- label until its new file is in place. A writer takes the lock with mkdir
+-- (no -p), which fails while another holds it; then writes "<epoch seconds>
+-- <token>" to owner inside it, the token unique to this writer. It stages its
+-- new file under a name unique to it, renames it over the old one, and
+-- releases by removing owner and then the directory. A writer that finds the
+-- lock held retries for about two seconds; a lock whose owner is more than 30
+-- seconds old, or still names none at the end of the wait, was left by a
+-- writer that died and is broken. A writer of any field of the file, such as
+-- purpose, takes the same lock. A label Rex refuses leaves the file as it was.
 
-local function command(argv)
-    return assert(rex.exec(argv))
-end
+local M = {}
 
-local function checked_command(argv)
-    local result = command(argv)
-    assert(result.ok, argv[1] .. " failed: " .. result.stderr)
-end
+M.GLYPH_SLOTS = { "stack", "pr" }
+local SLOTS = { base = true, stack = true, pr = true }
 
-local function acquire_lock(path)
-    local result
-    for attempt = 0, 10 do
-        if attempt > 0 then
-            checked_command({ "sleep", "0.05" })
-        end
-        result = command({ "mkdir", "-m", "700", path })
-        if result.ok then
-            return
-        end
-    end
-    if command({ "test", "-d", path }).ok then
-        error("session label is locked: " .. path, 0)
-    end
-    error("cannot lock " .. path .. ": " .. result.stderr, 0)
-end
-
--- Rex's Lua JSON tables lose nulls and cannot distinguish empty arrays
--- from empty objects. Keep other writers' members in their original JSON,
--- dropping the members named in `owned`.
--- The input has already been validated by rex.json.decode.
-local function other_members(contents, owned)
-    local members = {}
-    local cursor = contents:find("{", 1, true) + 1
-    local start = cursor
-    local colon
-    local depth = 0
-    local quoted = false
-    while cursor <= #contents do
-        local character = contents:sub(cursor, cursor)
-        if quoted then
-            if character == "\\" then
-                cursor = cursor + 1
-            elseif character == '"' then
-                quoted = false
-            end
-        elseif character == '"' then
-            quoted = true
-        elseif character == ":" and depth == 0 then
-            colon = cursor
-        elseif depth == 0 and (character == "," or character == "}") then
-            if colon then
-                local key = assert(rex.json.decode(contents:sub(start, colon - 1)))
-                if not owned[key] then
-                    members[#members + 1] = contents:sub(start, cursor - 1)
-                end
-            end
-            start = cursor + 1
-            colon = nil
-        elseif character == "{" or character == "[" then
-            depth = depth + 1
-        elseif character == "}" or character == "]" then
-            depth = depth - 1
-        end
-        cursor = cursor + 1
-    end
-    return members
+local function state_dir()
+  local root = os.getenv("XDG_STATE_HOME")
+  if not root or root == "" then
+    root = (os.getenv("HOME") or "") .. "/.local/state"
+  end
+  return root .. "/rex/labels"
 end
 
-local function check_state_fields(document, path)
-    for _, key in ipairs(state_fields) do
-        local value = document[key]
-        if value ~= nil and type(value) ~= "string" then
-            error("invalid label state field " .. key .. " in " .. path, 0)
-        end
-    end
+local function path_for(session_id)
+  return state_dir() .. "/" .. session_id .. ".json"
 end
 
-local function read_document(path)
-    local file, open_error = io.open(path, "rb")
-    if not file then
-        local exists = command({ "test", "-e", path })
-        local symlink = command({ "test", "-L", path })
-        if exists.code == 1 and symlink.code == 1 then
-            return nil
-        end
-        error(open_error, 0)
+-- The glyphs in slot order, adjoined. Empty when no slot holds one.
+function M.prefix(record)
+  local glyphs = {}
+  for _, slot in ipairs(M.GLYPH_SLOTS) do
+    local glyph = record[slot]
+    if type(glyph) == "string" and glyph ~= "" then
+      glyphs[#glyphs + 1] = glyph
     end
-    local contents, read_error = file:read("*a")
-    local closed, close_error = file:close()
-    assert(contents, read_error)
-    assert(closed, close_error)
-    assert(contents:match("^%s*{"), "label state must be a JSON object: " .. path)
-    local decoded, decode_error = rex.json.decode(contents)
-    assert(type(decoded) == "table", decode_error or "invalid label state: " .. path)
-    check_state_fields(decoded, path)
-    if type(decoded.state) == "table" then
-        check_state_fields(decoded.state, path)
-    end
-    return decoded, contents
+  end
+  return table.concat(glyphs)
 end
 
-local function write_file(path, contents)
-    local file = assert(io.open(path, "wb"))
-    local written, write_error = file:write(contents)
-    local closed, close_error = file:close()
-    assert(written, write_error)
-    assert(closed, close_error)
+function M.compose(record)
+  local prefix = M.prefix(record)
+  local base = record.base or ""
+  if prefix == "" then
+    return base
+  end
+  if base == "" then
+    return prefix
+  end
+  return prefix .. " " .. base
 end
 
-local function write_document(path, state, members)
-    local contents = assert(rex.json.encode(state))
-    if members and #members > 0 then
-        contents = contents:sub(1, -2) .. "," .. table.concat(members, ",") .. "}"
-    end
-    write_file(path, contents)
-end
-
-local function check_view(view, session_id)
-    assert(type(view.label) == "string", "Rex returned no label for " .. session_id)
-    return view
-end
-
-local function icon_prefix(state)
-    return (state.stack or "") .. (state.pr or "")
-end
-
--- Rex trims Unicode White_Space at both ends before applying the label.
-local unicode_space = {
-    ["\194\133"] = true, ["\194\160"] = true, ["\225\154\128"] = true,
-    ["\226\128\168"] = true, ["\226\128\169"] = true, ["\226\128\175"] = true,
-    ["\226\129\159"] = true, ["\227\128\128"] = true,
-}
-for byte = 128, 138 do
-    unicode_space[string.char(226, 128, byte)] = true
-end
-
-local function trim_label(label)
-    local first, last
-    for start, character, finish in label:gmatch("()([%z\1-\255][\128-\191]*)()") do
-        if not unicode_space[character] and not character:match("^%s$") then
-            first = first or start
-            last = finish - 1
-        end
-    end
-    return first and label:sub(first, last) or ""
-end
-
-local function composed_label(state)
-    local prefix = icon_prefix(state)
-    local base = trim_label(state.base)
-    return trim_label(prefix == "" and base or (prefix .. " " .. base))
-end
-
-local function replace_document(staged, destination, document, members)
-    write_document(staged, document, members)
-    assert(os.rename(staged, destination))
-end
-
-local function applied_state(pending, live)
-    local state = pending.state
-    if state.written ~= "" then
-        if pending.revision ~= nil or state.written == live.label then
-            return state
-        end
-    elseif pending.revision ~= nil and pending.revision == live.revision then
-        -- Only Rex knows the generated default. An equal revision identifies it.
-        state.written = live.label
-        return state
-    end
-end
-
-local function update_locked(path, staged, target, slot, value)
-    local decoded, contents = read_document(path)
-    local state = {}
-    for key in pairs(label_fields) do
-        state[key] = decoded and decoded[key]
-    end
-    local members = contents and other_members(contents, label_fields)
-    local pending_path = path .. ".pending"
-    local pending = read_document(pending_path)
-    local live, view_error = rex.session.view(target)
-    if not live and tostring(view_error):find("stream is not attached to session " .. target.session_id, 1, true) then
-        local attached = assert(rex.session.attach(target))
-        target.attached_here = true
-        live = attached.view
-    end
-    check_view(assert(live, view_error), target.session_id)
-
-    if pending then
-        local recovered = applied_state(pending, live)
-        if recovered then
-            replace_document(staged, path, recovered, members)
-            state = recovered
-        end
-        checked_command({ "rm", "-f", pending_path })
-    end
-
-    local was_default = state.written == live.label and state.base ~= nil and composed_label(state) == ""
-    if state.written ~= nil and trim_label(state.written) ~= live.label then
-        local prefix = icon_prefix(state)
-        state.base = live.label
-        if prefix ~= "" and live.label:sub(1, #prefix) == prefix then
-            state.base = live.label:sub(#prefix + 1)
-            if state.base:sub(1, 1) == " " then
-                state.base = state.base:sub(2)
-            end
-        end
-        state.renamed = true
-    elseif state.base == nil then
-        state.base = live.label
-    end
-
-    value = trim_label(value)
-    if slot == "base" then
-        if not state.renamed then
-            state.base = value
-        end
-    else
-        state[slot] = value ~= "" and value or nil
-    end
-
-    local composed = composed_label(state)
-    state.written = composed == "" and was_default and live.label or composed
-    if state.written == live.label then
-        replace_document(staged, path, state, members)
-        return
-    end
-
-    -- Publish the intent before calling Rex and keep it across failed reads or renames.
-    pending = { state = state }
-    replace_document(staged, pending_path, pending)
-    local result = assert(rex.session.set_label({ session_id = target.session_id, label = composed }))
-    pending.revision = result.revision
-    replace_document(staged, pending_path, pending)
-    local updated = check_view(assert(rex.session.view({ session_id = target.session_id })), target.session_id)
-    local applied = assert(applied_state(pending, updated), "Rex default label could not be confirmed")
-    replace_document(staged, path, applied, members)
-    checked_command({ "rm", "-f", pending_path })
-end
-
-local function stable_session(session_id)
-    return type(session_id) == "string" and session_id:match("^[%w_:%-.]+$") ~= nil
-        and session_id ~= "." and session_id ~= ".."
-end
-
--- Runs `change(path, staged, target)` while holding the session's directory lock.
--- `change` stages the replacement record at `staged` and renames it over `path`.
-local function with_lock(session_id, change)
-    local home = os.getenv("HOME")
-    if not home or home == "" then
-        return nil, "HOME is required to locate Rex label state"
-    end
-
-    local directory = home .. "/.local/state/rex/labels"
-    local path = directory .. "/" .. session_id .. ".json"
-    local lock = path .. ".lock"
-    local staged = lock .. "/pending.json"
-    local target = { session_id = session_id }
-    local locked = false
-    local ok, change_error = pcall(function()
-        checked_command({ "mkdir", "-p", "-m", "700", directory })
-        acquire_lock(lock)
-        locked = true
-        change(path, staged, target)
-    end)
-
-    local function record_cleanup(cleaned, cleanup_error)
-        if not cleaned then
-            change_error = ok and tostring(cleanup_error) or (tostring(change_error) .. "\n" .. tostring(cleanup_error))
-            ok = false
-        end
-    end
-    if target.attached_here then
-        record_cleanup(pcall(function()
-            assert(rex.session.detach({ session_id = session_id }))
-        end))
-    end
-    if locked then
-        record_cleanup(pcall(checked_command, { "rm", "-f", staged }))
-        record_cleanup(pcall(checked_command, { "rmdir", lock }))
-    end
-    if not ok then
-        return nil, tostring(change_error)
-    end
-    return true
-end
-
-function label.update(session_id, slot, value)
-    if not stable_session(session_id) then
-        return nil, invalid_session
-    end
-    if slot ~= "stack" and slot ~= "pr" and slot ~= "base" then
-        return nil, "slot must be stack, pr, or base"
-    end
-    if type(value) ~= "string" then
-        return nil, "value must be a string (use --args with JSON for numeric or boolean text)"
-    end
-    return with_lock(session_id, function(path, staged, target)
-        update_locked(path, staged, target, slot, value)
-    end)
-end
-
--- Replaces only the record's `purpose` member with `purpose_json`, a JSON
--- value kept as its original text. Label slots and other members are kept.
-function label.publish_purpose(session_id, purpose_json)
-    if not stable_session(session_id) then
-        return nil, invalid_session
-    end
-    if type(purpose_json) ~= "string" then
-        return nil, "purpose must be JSON text"
-    end
-    local _, decode_error = rex.json.decode(purpose_json)
-    if decode_error then
-        return nil, "purpose must be JSON text: " .. tostring(decode_error)
-    end
-    return with_lock(session_id, function(path, staged)
-        local _, contents = read_document(path)
-        local members = contents and other_members(contents, purpose_field) or {}
-        members[#members + 1] = '"purpose":' .. purpose_json
-        write_file(staged, "{" .. table.concat(members, ",") .. "}")
-        assert(os.rename(staged, path))
-    end)
-end
-
-if ... == "label" then
+-- What remains of a label once the glyphs it was written with are gone. Only
+-- a leading prefix followed by its space counts, so a name that merely
+-- contains the glyphs keeps them.
+local function strip_prefix(label, prefix)
+  if prefix == "" then
     return label
+  end
+  local lead = prefix .. " "
+  if label:sub(1, #lead) == lead then
+    return label:sub(#lead + 1)
+  end
+  if label == prefix then
+    return ""
+  end
+  return label
 end
 
-local args = rex.args or {}
-local ok, update_error = label.update(args.session, args.slot, args.value)
-if not ok then
-    error(update_error, 0)
+local function load(path)
+  local file = io.open(path, "r")
+  if not file then
+    return {}
+  end
+  local text = file:read("*a")
+  file:close()
+  local ok, record = pcall(rex.json.decode, text)
+  if not ok or type(record) ~= "table" then
+    return nil, "unreadable " .. path
+  end
+  return record
 end
+
+-- A name no other writer picks: it stages this writer's save and marks the
+-- lock as this writer's.
+local function writer_token()
+  return string.format("%d-%d-%d", os.time(), math.floor(os.clock() * 1000000),
+    math.random(1, 1000000000))
+end
+
+local function save(path, record, token)
+  local temporary = path .. "." .. token .. ".tmp"
+  local file, err = io.open(temporary, "w")
+  if not file then
+    return nil, err
+  end
+  file:write(rex.json.encode(record))
+  file:close()
+  local ok, rename_err = os.rename(temporary, path)
+  if not ok then
+    os.remove(temporary)
+    return nil, rename_err
+  end
+  return true
+end
+
+-- The session lock, as the header describes it.
+local LOCK_TRIES = 20
+local LOCK_PAUSE = "0.1"
+local LOCK_STALE_SECONDS = 30
+
+local function read_owner(lock)
+  local file = io.open(lock .. "/owner", "r")
+  if not file then
+    return nil
+  end
+  local owner = file:read("*a")
+  file:close()
+  return owner
+end
+
+local function succeeded(argv)
+  local result = rex.exec(argv)
+  return type(result) == "table" and result.ok == true
+end
+
+local function owner_is_stale(owner, waited_out)
+  if owner == nil then
+    return waited_out
+  end
+  local since = tonumber(owner:match("^(%d+) "))
+  return since == nil or os.time() - since > LOCK_STALE_SECONDS
+end
+
+local function remove_lock(lock)
+  os.remove(lock .. "/owner")
+  os.remove(lock)
+end
+
+-- Breaks the lock only while it still carries the owner judged stale.
+local function break_lock(lock, owner)
+  if read_owner(lock) == owner then
+    remove_lock(lock)
+  end
+end
+
+local function take(lock, token)
+  if not succeeded({ "mkdir", lock }) then
+    return false
+  end
+  local file = io.open(lock .. "/owner", "w")
+  if file then
+    file:write(os.time() .. " " .. token)
+    file:close()
+  end
+  return true
+end
+
+-- Waits a bounded while for the lock. A lock whose owner is older than
+-- LOCK_STALE_SECONDS, or that still names no owner once the wait is over,
+-- was left by a writer that died, and is broken.
+local function acquire(lock, token)
+  for try = 1, LOCK_TRIES do
+    if take(lock, token) then
+      return true
+    end
+    local owner = read_owner(lock)
+    if owner_is_stale(owner, try == LOCK_TRIES) then
+      break_lock(lock, owner)
+      if take(lock, token) then
+        return true
+      end
+    end
+    if try < LOCK_TRIES then
+      rex.exec({ "sleep", LOCK_PAUSE })
+    end
+  end
+  return false
+end
+
+local function release(lock, token)
+  local owner = read_owner(lock)
+  if owner == nil or owner:match(" (.*)$") == token then
+    remove_lock(lock)
+  end
+end
+
+local function current_label(session_id)
+  local view = rex.session.view({ session_id = session_id })
+  if type(view) ~= "table" or type(view.label) ~= "string" then
+    return nil
+  end
+  return view.label
+end
+
+-- The update itself, run with the session lock held.
+local function update_locked(session_id, slot, value, path, token)
+  local record, load_err = load(path)
+  if not record then
+    return nil, "label: " .. load_err
+  end
+  local shown = current_label(session_id)
+  if not shown then
+    return nil, "label: no session " .. session_id
+  end
+
+  if record.base == nil then
+    record.base = shown
+  elseif type(record.written) == "string" and shown ~= record.written then
+    record.base = strip_prefix(shown, M.prefix(record))
+    record.renamed = true
+  end
+
+  if slot == "base" then
+    if not record.renamed then
+      record.base = value or ""
+    end
+  elseif value == nil or value == "" then
+    record[slot] = nil
+  else
+    record[slot] = value
+  end
+
+  local wanted = M.compose(record)
+  local changed = wanted ~= shown
+  if changed then
+    local _, err = rex.session.set_label({ session_id = session_id, label = wanted })
+    if err then
+      return nil, "label: set_label " .. session_id .. ": " .. tostring(err)
+    end
+    record.written = current_label(session_id) or wanted
+  else
+    record.written = shown
+  end
+
+  local ok, save_err = save(path, record, token)
+  if not ok then
+    return nil, "label: " .. tostring(save_err)
+  end
+  return { label = record.written, changed = changed }
+end
+
+-- Set one slot and give Rex the label that follows. Returns
+-- { label = <the label Rex shows>, changed = <whether Rex was asked> }, or
+-- nil and a message. A label Rex refuses leaves the file as it was.
+function M.update(session_id, slot, value)
+  if type(session_id) ~= "string" or session_id == "" or session_id:find("/", 1, true)
+    or session_id:sub(1, 1) == "." then
+    return nil, "label: no usable session id"
+  end
+  if not SLOTS[slot] then
+    return nil, "label: unknown slot " .. tostring(slot)
+  end
+  if value ~= nil and type(value) ~= "string" then
+    value = tostring(value)
+  end
+
+  local path = path_for(session_id)
+  local lock = path .. ".lock"
+  local token = writer_token()
+  rex.exec({ "mkdir", "-p", state_dir() })
+  if not acquire(lock, token) then
+    return nil, "label: " .. session_id .. " is locked by another writer"
+  end
+  local ran, result, err = pcall(update_locked, session_id, slot, value, path, token)
+  release(lock, token)
+  if not ran then
+    error(result, 0)
+  end
+  return result, err
+end
+
+-- Run as a script, `rex do label.lua` hands the arguments over in rex.args.
+local args = rex and rex.args
+if type(args) == "table" and args.session ~= nil and args.slot ~= nil then
+  local result, err = M.update(args.session, args.slot, args.value)
+  if not result then
+    error(err, 0)
+  end
+  return result
+end
+
+return M
