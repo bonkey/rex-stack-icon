@@ -3,7 +3,7 @@ title: Publish worktree purpose under the session label lock
 id: 2026-12-03-bucket
 date: 2026-12-03
 areas: [rex, labels]
-references: [2026-12-03-turnstile, 2026-12-03-envelope]
+references: [2026-12-03-turnstile, 2026-12-03-envelope, 2026-12-07-trellis]
 tldr: The worktree purpose is written through the same per-session directory lock as label updates, so neither writer drops the other's fields.
 ---
 

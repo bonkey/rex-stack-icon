@@ -3,7 +3,7 @@ title: Recover interrupted Rex label writes
 id: 2026-12-03-acorn
 date: 2026-12-03
 areas: [rex, labels]
-references: [2026-12-03-turnstile]
+references: [2026-12-03-turnstile, 2026-12-07-trellis]
 tldr: Record the intended label separately so a retry can recover a write Rex already applied.
 ---
 
