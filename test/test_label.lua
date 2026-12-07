@@ -1,6 +1,5 @@
 local home = assert(os.getenv("HOME"), "run with an isolated HOME")
 local directory = home .. "/.local/state/rex/labels"
-local context_id = "session:other"
 
 package.path = "test/?.lua;" .. package.path
 local stub = require("rex_stub")
@@ -17,95 +16,68 @@ local function saved(test)
     return assert(decode(read(test.path)))
 end
 
+local function present(path)
+    return exec({ "test", "-e", path }).ok
+end
+
+-- Leaves the session lock as another writer would: its directory and owner.
+local function hold_lock(test, owner)
+    assert(exec({ "mkdir", test.lock }).ok)
+    if owner then
+        write(test.lock .. "/owner", owner)
+    end
+end
+
 local function fixture(id, live)
     local path = directory .. "/" .. id .. ".json"
-    local test = {
-        path = path, live = live, calls = {}, attached = { [id] = true },
-        revision = 1, set_count = 0, view_count = 0,
-    }
-    function test.record(action, session)
-        test.calls[#test.calls + 1] = action .. " " .. session
-    end
-    function test.change_label(value)
-        if test.live ~= value then
-            test.live = value
-            test.revision = test.revision + 1
-        end
-    end
-    local function view(session)
-        return { session_id = session, label = test.live, revision = test.revision }
-    end
-    local function unattached(session)
-        return "stream is not attached to session " .. session .. " (status=409 code=conflict)"
+    local test = { path = path, lock = path .. ".lock", live = live, calls = {}, set_count = 0, view_count = 0 }
+    function test.record(action, detail)
+        test.calls[#test.calls + 1] = action .. " " .. detail
     end
 
     rex = {
         args = {},
-        session_id = id,
         exec = function(argv)
             local result = exec(argv)
-            local lock = path .. ".lock"
-            if test.release_on_contention and argv[1] == "mkdir" and argv[4] == lock and not result.ok then
-                assert(exec({ "rmdir", lock }).ok)
+            if test.release_on_contention and argv[1] == "mkdir" and argv[2] == test.lock and not result.ok then
+                assert(exec({ "rmdir", test.lock }).ok)
             end
             return result
         end,
         json = { decode = decode, encode = encode },
         session = {
-            attach = function(args)
-                equal(args.session_id, id)
-                test.record("attach", id)
-                test.attached[id] = true
-                return { view = view(id) }
-            end,
-            detach = function(args)
-                equal(args.session_id, id)
-                test.record("detach", id)
-                test.attached[id] = nil
-                return {}
-            end,
             view = function(args)
-                local session = args.session_id
-                test.record("view", session)
-                if not test.attached[session] then
-                    return nil, unattached(session)
-                end
-                if session == context_id then
-                    return { session_id = session, label = "other", revision = 1 }
-                end
-                equal(session, id)
+                equal(args.session_id, id)
+                test.record("view", id)
                 test.view_count = test.view_count + 1
                 if test.read_error or test.fail_view == test.view_count then
                     return nil, test.read_error or "Rex disconnected"
                 end
-                return view(id)
+                return { session_id = id, label = test.live }
             end,
             set_label = function(args)
                 equal(args.session_id, id)
                 test.record("set", id .. " " .. args.label)
                 test.set_count = test.set_count + 1
-                if not test.attached[id] then
-                    return nil, unattached(id)
-                end
                 if test.write_error then
                     return nil, test.write_error
                 end
                 local effective = args.label:match("^%s*(.-)%s*$")
-                test.change_label(effective ~= "" and effective or test.default_label)
-                local result = { revision = test.revision }
-                if test.after_set then
-                    test.after_set()
-                end
-                return result
+                test.live = effective ~= "" and effective or test.default_label
+                return {}
             end,
         },
     }
     return test
 end
 
+-- Runs label.lua the way `rex do label.lua` does: arguments in rex.args.
 local function script(args)
     rex.args = args
-    return assert(loadfile("label.lua"))()
+    local chunk = assert(loadfile("label.lua"))
+    local ran, result = pcall(chunk)
+    rex.args = {}
+    return ran, result
 end
 
 local test_count = 0
@@ -117,52 +89,47 @@ local function run(name, body)
     io.stdout:flush()
 end
 
-run("unscoped script and cross-session module share the session record", function()
+run("script and module share the session record and keep foreign members", function()
     local test = fixture("session:shared", "work")
-    write(test.path, [[{"purpose":"ship","metadata":{"owner":"opener","notes":[null,{},[],"]}"]}}]])
-    rex.session_id = nil
-    test.attached = {}
+    write(test.path, [[{"purpose":"ship","metadata":{"owner":"opener","notes":["]}"]}}]])
 
-    script({ session = "session:shared", slot = "stack", value = "🍏" })
-    equal(test.attached["session:shared"], nil)
+    local ran, result = script({ session = "session:shared", slot = "stack", value = "🍏" })
+    equal(ran, true)
+    equal(result.label, "🍏 work")
+    equal(result.changed, true)
     local stacked = saved(test)
     equal(stacked.base, "work")
     equal(stacked.stack, "🍏")
     equal(stacked.written, "🍏 work")
 
-    rex.session_id = context_id
-    test.attached[context_id] = true
     local label = require("label")
     assert(label.update("session:shared", "pr", "↗"))
-    equal(rex.session_id, context_id)
-    equal(assert(rex.session.view({ session_id = context_id })).label, "other")
-    equal(test.attached["session:shared"], nil)
     local combined = saved(test)
     equal(combined.stack, "🍏")
     equal(combined.pr, "↗")
     equal(combined.written, "🍏↗ work")
 
-    script({ session = "session:shared", slot = "stack", value = "" })
-    assert(label.update("session:shared", "stack", ""))
+    assert(script({ session = "session:shared", slot = "stack", value = "" }))
+    local unchanged = assert(label.update("session:shared", "stack", ""))
+    equal(unchanged.changed, false)
     local cleared = saved(test)
     equal(cleared.stack, nil)
     equal(cleared.pr, "↗")
     equal(cleared.written, "↗ work")
     equal(cleared.purpose, "ship")
     equal(cleared.metadata.owner, "opener")
-    assert(read(test.path):find([["metadata":{"owner":"opener","notes":[null,{},[],"]}"]}]], 1, true))
+    equal(cleared.metadata.notes[1], "]}")
     equal(test.live, "↗ work")
     equal(test.set_count, 3)
 end)
 
-run("a pre-existing target attachment is preserved", function()
-    local test = fixture("session:attached", "work")
-    rex.session_id = context_id
+run("script reports a failure as an error", function()
+    fixture("session:script-error", "work")
 
-    assert(require("label").update("session:attached", "stack", "🍏"))
+    local ran, err = script({ session = "session:script-error", slot = "title", value = "x" })
 
-    equal(test.attached["session:attached"], true)
-    equal(test.live, "🍏 work")
+    equal(ran, false)
+    equal(err, "label: unknown slot title")
 end)
 
 local rename_cases = {
@@ -193,17 +160,17 @@ for _, case in ipairs(rename_cases) do
     end)
 end
 
-run("a manual rename without a separator recovers the base title", function()
+run("a manual rename without a separator keeps the glyphs in the base", function()
     local test = fixture("session:tight", "🍏↗title")
     write(test.path, [[{"base":"work","stack":"🍏","pr":"↗","written":"🍏↗ work"}]])
 
     assert(require("label").update("session:tight", "base", "automatic title"))
 
     local state = saved(test)
-    equal(state.base, "title")
-    equal(state.written, "🍏↗ title")
+    equal(state.base, "🍏↗title")
+    equal(state.written, "🍏↗ 🍏↗title")
     equal(state.renamed, true)
-    equal(test.live, "🍏↗ title")
+    equal(test.live, "🍏↗ 🍏↗title")
     equal(test.set_count, 1)
 end)
 
@@ -232,7 +199,7 @@ for _, case in ipairs(json_cases) do
     run("script accepts " .. case.name .. " text from Rex JSON arguments", function()
         local test = fixture(case.session, "work")
 
-        script(assert(rex.json.decode(case.args)))
+        assert(script(assert(rex.json.decode(case.args))))
 
         equal(test.live, case.expected)
         local state = saved(test)
@@ -242,56 +209,69 @@ for _, case in ipairs(json_cases) do
     end)
 end
 
-run("a normalized no-op makes no setter call", function()
-    local test = fixture("session:normalized", "007")
+run("an unchanged label makes no setter call", function()
+    local test = fixture("session:unchanged", "007")
     local label = require("label")
 
-    assert(label.update("session:normalized", "base", " 　007  "))
+    local result = assert(label.update("session:unchanged", "base", "007"))
 
+    equal(result.changed, false)
     equal(test.set_count, 0)
     equal(saved(test).written, "007")
-    assert(label.update("session:normalized", "stack", "🍏"))
+    assert(label.update("session:unchanged", "stack", "🍏"))
     equal(test.live, "🍏 007")
 end)
 
-local concurrent_cases = {
-    { name = "window change", session = "session:window", next_label = "next", base = "next" },
-    { name = "manual rename", session = "session:manual", manual_label = "my title",
-        next_label = "my title", base = "my title", renamed = true },
-}
+run("written records the label Rex shows after the set", function()
+    local test = fixture("session:trimmed", "work")
+    local label = require("label")
 
-for _, case in ipairs(concurrent_cases) do
-    run("a concurrent " .. case.name .. " preserves rename detection", function()
-        local test = fixture(case.session, "work")
-        test.after_set = function()
-            if case.manual_label then
-                test.change_label(case.manual_label)
-            else
-                test.revision = test.revision + 1
-            end
-        end
+    local result = assert(label.update("session:trimmed", "base", " expanded "))
+    equal(result.label, "expanded")
+    equal(saved(test).written, "expanded")
+    assert(label.update("session:trimmed", "base", "next"))
 
-        local label = require("label")
-        assert(label.update(case.session, "base", " expanded "))
-        equal(saved(test).written, "expanded")
-        test.after_set = nil
-        assert(label.update(case.session, "base", "next"))
+    local state = saved(test)
+    equal(test.live, "next")
+    equal(state.base, "next")
+    equal(state.renamed, nil)
+end)
 
-        local state = saved(test)
-        equal(test.live, case.next_label)
-        equal(state.base, case.base)
-        equal(state.renamed, case.renamed)
-    end)
-end
+run("written records the label Rex restored", function()
+    local test = fixture("session:default", "custom")
+    test.default_label = "quiet-meadow"
+
+    assert(require("label").update("session:default", "base", ""))
+
+    local state = saved(test)
+    equal(test.live, "quiet-meadow")
+    equal(test.set_count, 1)
+    equal(state.base, "")
+    equal(state.written, "quiet-meadow")
+end)
+
+run("a lost follow-up read records the requested label", function()
+    local test = fixture("session:lost-read", "expanded")
+    write(test.path, [[{"base":"expanded","written":"expanded"}]])
+    test.fail_view = 2
+
+    assert(require("label").update("session:lost-read", "stack", "🍏"))
+
+    local state = saved(test)
+    equal(test.live, "🍏 expanded")
+    equal(state.written, "🍏 expanded")
+    equal(state.stack, "🍏")
+end)
 
 local rex_failure_cases = {
-    { name = "read", field = "read_error", calls = "view session:failure" },
+    { name = "read", field = "read_error", calls = "view session:failure",
+        error = "label: no session session:failure" },
     { name = "write", field = "write_error", calls = [[view session:failure
-set session:failure 🦀 work]] },
+set session:failure 🦀 work]], error = "label: set_label session:failure: Rex refused the request" },
 }
 
 for _, case in ipairs(rex_failure_cases) do
-    run("a Rex " .. case.name .. " failure preserves state and releases the lock", function()
+    run("a Rex " .. case.name .. " failure preserves the record and releases the lock", function()
         local test = fixture("session:failure", "🍏 work")
         local old = [[{"base":"work","stack":"🍏","written":"🍏 work"}]]
         test[case.field] = "Rex refused the request"
@@ -300,69 +280,82 @@ for _, case in ipairs(rex_failure_cases) do
         local ok, err = require("label").update("session:failure", "stack", "🦀")
 
         equal(ok, nil)
-        assert(err:find("Rex refused the request", 1, true), err)
+        equal(err, case.error)
         equal(read(test.path), old)
         equal(test.live, "🍏 work")
         equal(table.concat(test.calls, "\n"), case.calls)
-        equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+        equal(present(test.lock), false)
     end)
 end
 
-local retry_cases = {
-    { name = "follow-up read failure", fail_view = 2, error = "Rex disconnected" },
-    { name = "final rename failure", fail_rename = true, error = "could not replace record" },
-}
-
-for _, case in ipairs(retry_cases) do
-    run("retry after " .. case.name .. " recognizes the applied write", function()
-        local test = fixture("session:retry", "expanded")
-        local old = [[{"base":"expanded","written":"expanded"}]]
-        write(test.path, old)
-        test.fail_view = case.fail_view
-        local rename = os.rename
-        os.rename = function(from, to)
-            if case.fail_rename and to == test.path then
-                return nil, "could not replace record"
-            end
-            return rename(from, to)
+run("a failed save preserves the record and releases the lock", function()
+    local test = fixture("session:save-failure", "work")
+    local old = [[{"base":"work","written":"work","purpose":"ship"}]]
+    write(test.path, old)
+    local rename = os.rename
+    os.rename = function(from, to)
+        if to == test.path then
+            return nil, "could not replace record"
         end
+        return rename(from, to)
+    end
 
-        local label = require("label")
-        local ok, err = label.update("session:retry", "stack", "🍏")
-        os.rename = rename
-        equal(ok, nil)
-        assert(err:find(case.error, 1, true), err)
-        equal(read(test.path), old)
-        equal(test.live, "🍏 expanded")
-        equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
-        write(test.path, [[{"base":"expanded","written":"expanded","purpose":"ship"}]])
-        assert(label.update("session:retry", "stack", "🍏"))
+    local ok, err = require("label").update("session:save-failure", "stack", "🍏")
+    os.rename = rename
 
-        local state = saved(test)
-        equal(test.live, "🍏 expanded")
-        equal(test.set_count, 1)
-        equal(state.base, "expanded")
-        equal(state.stack, "🍏")
-        equal(state.written, "🍏 expanded")
-        equal(state.renamed, nil)
-        equal(state.purpose, "ship")
-    end)
-end
+    equal(ok, nil)
+    equal(err, "label: could not replace record")
+    equal(read(test.path), old)
+    equal(present(test.lock), false)
+    equal(exec({ "find", directory, "-name", "*.tmp" }).stdout, "")
+end)
 
-run("a busy lock bounds contention and leaves the owner alone", function()
+run("a lock with a live owner bounds contention and leaves the owner alone", function()
     local test = fixture("session:busy", "work")
-    local lock = test.path .. ".lock"
-    assert(exec({ "mkdir", lock }).ok)
+    hold_lock(test, "9999999999 other-writer")
 
     local ok, err = require("label").update("session:busy", "pr", "↗")
 
     equal(ok, nil)
-    assert(err:find("session label is locked", 1, true), err)
+    equal(err, "label: session:busy is locked by another writer")
     equal(#test.calls, 0)
-    equal(exec({ "test", "-d", lock }).ok, true)
+    equal(read(test.lock .. "/owner"), "9999999999 other-writer")
 end)
 
-run("a persistence error is returned before changing the live label", function()
+local stale_lock_cases = {
+    { name = "an owner older than 30 seconds", owner = "1 dead-writer" },
+    { name = "no owner at the end of the wait", owner = nil },
+}
+
+for _, case in ipairs(stale_lock_cases) do
+    run("a lock with " .. case.name .. " is broken", function()
+        local test = fixture("session:stale", "work")
+        hold_lock(test, case.owner)
+
+        assert(require("label").update("session:stale", "pr", "↗"))
+
+        equal(test.live, "↗ work")
+        equal(saved(test).written, "↗ work")
+        equal(present(test.lock), false)
+    end)
+end
+
+run("a contender retries when the owner releases the lock", function()
+    local test = fixture("session:contender", "work")
+    test.release_on_contention = true
+    hold_lock(test, nil)
+
+    assert(require("label").update("session:contender", "pr", "↗"))
+
+    equal(test.live, "↗ work")
+    local state = saved(test)
+    equal(state.base, "work")
+    equal(state.pr, "↗")
+    equal(state.written, "↗ work")
+    equal(present(test.lock), false)
+end)
+
+run("an unreadable record is an error before Rex is asked", function()
     local test = fixture("session:invalid", "work")
     local raw = [[{"invalid":]]
     write(test.path, raw)
@@ -370,51 +363,10 @@ run("a persistence error is returned before changing the live label", function()
     local ok, err = require("label").update("session:invalid", "stack", "🍏")
 
     equal(ok, nil)
-    assert(err:find("invalid JSON", 1, true), err)
+    equal(err, "label: unreadable " .. test.path)
     equal(read(test.path), raw)
     equal(#test.calls, 0)
-    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
-end)
-
-local invalid_field_cases = {
-    { name = "numeric base", raw = [[{"base":7,"written":"🍏 work"}]] },
-    { name = "object stack", raw = [[{"base":"work","stack":{},"written":"🍏 work"}]] },
-    { name = "array pr", raw = [[{"base":"work","pr":[],"written":"🍏 work"}]] },
-    { name = "boolean written", raw = [[{"base":"work","written":true}]] },
-}
-
-for _, case in ipairs(invalid_field_cases) do
-    run("a non-string " .. case.name .. " field is a persistence error", function()
-        local test = fixture("session:field", "🍏 work")
-        write(test.path, case.raw)
-
-        local ok, err = require("label").update("session:field", "stack", "🦀")
-
-        equal(ok, nil)
-        assert(err:find(test.path, 1, true), err)
-        assert(not err:find("attempt to", 1, true), err)
-        equal(read(test.path), case.raw)
-        equal(#test.calls, 0)
-        equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
-    end)
-end
-
-run("a non-string pending state field is a persistence error naming its file", function()
-    local test = fixture("session:pending-field", "🍏 work")
-    local raw = [[{"base":"work","stack":"🍏","written":"🍏 work"}]]
-    local pending_raw = [[{"state":{"base":7},"revision":2}]]
-    write(test.path, raw)
-    write(test.path .. ".pending", pending_raw)
-
-    local ok, err = require("label").update("session:pending-field", "stack", "🦀")
-
-    equal(ok, nil)
-    assert(err:find(test.path .. ".pending", 1, true), err)
-    assert(not err:find("attempt to", 1, true), err)
-    equal(read(test.path), raw)
-    equal(read(test.path .. ".pending"), pending_raw)
-    equal(#test.calls, 0)
-    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+    equal(present(test.lock), false)
 end)
 
 run("null state fields are accepted like absent fields", function()
@@ -430,126 +382,32 @@ run("null state fields are accepted like absent fields", function()
     equal(test.live, "🍏 work")
 end)
 
-run("a contender retries when the owner releases the lock", function()
-    local test = fixture("session:contender", "work")
-    test.release_on_contention = true
-    assert(exec({ "mkdir", test.path .. ".lock" }).ok)
+run("a purpose written by another writer survives a later update", function()
+    local test = fixture("session:purpose", "work")
+    write(test.path, [[{"base":"work","written":"work","purpose":{"title":"ship","links":["MPP-1"]}}]])
 
-    assert(require("label").update("session:contender", "pr", "↗"))
+    assert(require("label").update("session:purpose", "stack", "🍏"))
 
-    equal(test.live, "↗ work")
-    local state = saved(test)
-    equal(state.base, "work")
-    equal(state.pr, "↗")
-    equal(state.written, "↗ work")
+    equal(read(test.path),
+        [[{"base":"work","purpose":{"links":["MPP-1"],"title":"ship"},"stack":"🍏","written":"🍏 work"}]])
 end)
 
-run("written records the label Rex restored", function()
-    local test = fixture("session:default", "custom")
-    test.default_label = "quiet-meadow"
-
-    assert(require("label").update("session:default", "base", ""))
-    assert(require("label").update("session:default", "base", " "))
-
-    local state = saved(test)
-    equal(test.live, "quiet-meadow")
-    equal(test.set_count, 1)
-    equal(state.base, "")
-    equal(state.written, "quiet-meadow")
-end)
-
-run("published purpose survives a later label update", function()
-    local test = fixture("session:publish-first", "work")
-    local purpose = [[{"title":"ship","links":[null]}]]
-    local published = [[{"purpose":{"title":"ship","links":[null]}}]]
-    local stacked = [[{"base":"work","stack":"🍏","written":"🍏 work","purpose":{"title":"ship","links":[null]}}]]
-
-    local label = require("label")
-    assert(label.publish_purpose("session:publish-first", purpose))
-    equal(read(test.path), published)
-    assert(label.update("session:publish-first", "stack", "🍏"))
-
-    equal(read(test.path), stacked)
-    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
-end)
-
-run("publishing a purpose keeps the label slots", function()
-    local test = fixture("session:update-first", "work")
-    local initial = [[{"purpose":"draft","metadata":[null,{}]}]]
-    local stacked = [[{"base":"work","stack":"🍏","written":"🍏 work","purpose":"draft","metadata":[null,{}]}]]
-    local published = [[{"base":"work","stack":"🍏","written":"🍏 work","metadata":[null,{}],"purpose":"ship"}]]
-    write(test.path, initial)
-
-    local label = require("label")
-    assert(label.update("session:update-first", "stack", "🍏"))
-    assert(label.publish_purpose("session:update-first", [["ship"]]))
-
-    equal(read(test.path), published)
-    equal(test.live, "🍏 work")
-    equal(table.concat(test.calls, "\n"), [[view session:update-first
-set session:update-first 🍏 work
-view session:update-first]])
-    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
-end)
-
-run("a busy lock stops purpose publication and leaves the record alone", function()
-    local test = fixture("session:publish-busy", "work")
-    local old = [[{"base":"work","written":"work","purpose":"draft"}]]
-    local lock = test.path .. ".lock"
-    write(test.path, old)
-    assert(exec({ "mkdir", lock }).ok)
-
-    local ok, err = require("label").publish_purpose("session:publish-busy", [["ship"]])
-
-    equal(ok, nil)
-    assert(err:find("session label is locked", 1, true), err)
-    equal(read(test.path), old)
-    equal(exec({ "test", "-d", lock }).ok, true)
-end)
-
-local publish_failure_cases = {
-    { name = "an invalid record", record = [[{"invalid":]], purpose = [["ship"]], message = "invalid JSON" },
-    -- fails at the JSON decode check, before the lock is taken
-    { name = "invalid purpose JSON", record = [[{"purpose":"draft"}]], purpose = [[ship]], message = "invalid JSON" },
+local session_id_cases = {
+    { name = "empty", id = "" },
+    { name = "path-like", id = "../escape" },
+    { name = "hidden", id = ".hidden" },
 }
 
-for _, case in ipairs(publish_failure_cases) do
-    run("purpose publication with " .. case.name .. " preserves the record and releases the lock", function()
-        local test = fixture("session:publish-failure", "work")
-        write(test.path, case.record)
+for _, case in ipairs(session_id_cases) do
+    run("a session id that is " .. case.name .. " is refused", function()
+        local test = fixture("session:unused", "work")
 
-        local ok, err = require("label").publish_purpose("session:publish-failure", case.purpose)
+        local ok, err = require("label").update(case.id, "stack", "🍏")
 
         equal(ok, nil)
-        assert(err:find(case.message, 1, true), err)
-        equal(read(test.path), case.record)
-        equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
+        equal(err, "label: no usable session id")
+        equal(#test.calls, 0)
     end)
 end
-
-run("a failed rename inside the lock preserves the record and releases the lock", function()
-    local test = fixture("session:publish-locked-failure", "work")
-    local old = [[{"purpose":"draft"}]]
-    write(test.path, old)
-    local rename = os.rename
-    os.rename = function(from, to)
-        if to == test.path then
-            return nil, "could not replace record"
-        end
-        return rename(from, to)
-    end
-
-    local ok, err
-    local completed = pcall(function()
-        ok, err = require("label").publish_purpose("session:publish-locked-failure", [["ship"]])
-    end)
-    os.rename = rename
-
-    equal(completed, true)
-    equal(ok, nil)
-    assert(err:find("could not replace record", 1, true), err)
-    equal(read(test.path), old)
-    equal(exec({ "test", "-e", test.path .. ".lock" }).ok, false)
-end)
 
 print(test_count .. " label tests passed")

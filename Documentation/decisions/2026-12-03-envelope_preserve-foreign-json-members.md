@@ -3,7 +3,7 @@ title: Preserve JSON fields owned by other plugins
 id: 2026-12-03-envelope
 date: 2026-12-03
 areas: [rex, labels]
-references: []
+references: [2026-12-07-trellis]
 tldr: Carry other plugins’ JSON members through each session label update as original text.
 ---
 
